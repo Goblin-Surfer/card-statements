@@ -42,6 +42,7 @@
   .tabs button { min-height: 36px; padding: 0 14px; border: none; border-radius: 8px; font-size: 13px; font-weight: 700; cursor: pointer; background: transparent; color: var(--text-sub); }
   .tabs button.active { background: #211F1A; color: #FFFFFF; }
   #card-filter { width: 180px; }
+  #shared-filter { width: 150px; }
 
   .count { margin-left: auto; font-size: 13px; color: var(--text-muted); }
 
@@ -108,6 +109,7 @@
     .toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
     .month-nav { justify-content: center; }
     #card-filter { width: 100%; }
+    #shared-filter { width: 100%; }
     .tabs { justify-content: center; }
     .count { margin-left: 0; text-align: center; }
 
@@ -153,7 +155,11 @@
       </div>
       <select id="card-filter"></select>
       <div class="tabs" id="status-tabs"></div>
-      <button type="button" class="chip-toggle" id="shared-filter-toggle">清算対象のみ</button>
+      <select id="shared-filter" aria-label="清算対象で絞り込み">
+        <option value="all">清算：すべて</option>
+        <option value="only">清算対象のみ</option>
+        <option value="exclude">清算対象以外</option>
+      </select>
       <button type="button" class="chip-toggle special" id="special-filter-toggle">特別な出費のみ</button>
       <button type="button" class="chip-toggle" id="date-sort-toggle"></button>
       <span class="count" id="row-count"></span>
@@ -190,7 +196,7 @@
     month: today.getMonth() + 1, // 1-12
     cardFilter: 'all',
     statusFilter: 'all',
-    sharedOnly: false,
+    sharedFilter: 'all', // 'all' | 'only'（清算対象のみ）| 'exclude'（清算対象以外）
     specialOnly: false,
     dateAsc: true,
     rows: [],
@@ -203,7 +209,7 @@
   const monthLabel = document.getElementById('month-label');
   const cardFilterEl = document.getElementById('card-filter');
   const statusTabsEl = document.getElementById('status-tabs');
-  const sharedFilterToggle = document.getElementById('shared-filter-toggle');
+  const sharedFilterEl = document.getElementById('shared-filter');
   const specialFilterToggle = document.getElementById('special-filter-toggle');
   const dateSortToggle = document.getElementById('date-sort-toggle');
   const dateSortHead = document.getElementById('date-sort-head');
@@ -276,8 +282,9 @@
       rowCountEl.textContent = '';
     } else {
       const total = state.rows.reduce((sum, r) => sum + Number(r.amount), 0);
-      const label = state.sharedOnly && state.specialOnly ? '清算対象かつ特別な出費の合計'
-        : state.sharedOnly ? '清算対象の合計' : state.specialOnly ? '特別な出費の合計' : '合計';
+      const sharedLabel = { all: '', only: '清算対象', exclude: '清算対象以外' }[state.sharedFilter];
+      const label = sharedLabel && state.specialOnly ? sharedLabel + 'かつ特別な出費の合計'
+        : sharedLabel ? sharedLabel + 'の合計' : state.specialOnly ? '特別な出費の合計' : '合計';
       rowCountEl.innerHTML = state.rows.length + '件・' + label + ' <strong style="color:var(--text);font-size:15px;">'
         + total.toLocaleString('ja-JP') + '円</strong>';
     }
@@ -487,8 +494,8 @@
       row.is_shared = !next;
       showError('更新エラー: ' + error.message);
       renderRows();
-    } else if (state.sharedOnly) {
-      // 清算対象フィルタ表示中にオフにした場合は一覧から外す
+    } else if (state.sharedFilter !== 'all') {
+      // 清算対象で絞り込み中に切り替えた場合は、条件に合わなくなった行を一覧から外す
       await loadRows();
     }
   }
@@ -571,7 +578,9 @@
       query = query.eq('status', 'confirmed').not('category', 'is', null)
         .or('category_source.is.null,category_source.neq.ai');
     }
-    if (state.sharedOnly) query = query.eq('is_shared', true);
+    if (state.sharedFilter === 'only') query = query.eq('is_shared', true);
+    // is_shared が null の行も「清算対象以外」に含める
+    if (state.sharedFilter === 'exclude') query = query.not('is_shared', 'is', true);
     if (state.specialOnly) query = query.eq('is_special', true);
 
     const { data, error } = await query;
@@ -600,9 +609,8 @@
   dateSortToggle.addEventListener('click', toggleDateSort);
   dateSortHead.addEventListener('click', toggleDateSort);
 
-  sharedFilterToggle.addEventListener('click', () => {
-    state.sharedOnly = !state.sharedOnly;
-    sharedFilterToggle.classList.toggle('active', state.sharedOnly);
+  sharedFilterEl.addEventListener('change', () => {
+    state.sharedFilter = sharedFilterEl.value;
     loadRows();
   });
 
