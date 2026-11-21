@@ -232,6 +232,19 @@ function normalizeDate(raw: string, format: string): string {
   throw new Error(`未対応の date_format です: ${format}`);
 }
 
+// 三井住友カード（Vpass）の「確定前」形式のCSVか。
+// 確定後のCSVは1行目が「氏名 様,カード番号,カード名」の見出しで、3列目が金額。
+// 確定前は見出し行が無く「利用日,利用先,ご本人,1回払い,,'26/12,金額,…」と並ぶ（2026-10-24・2026-11-21に確認）。
+// 列の位置が違ううえ、利用先の書き方も確定後と違う（スペース、海外利用の店名）ため、読み替えて取り込むと
+// 確定後のCSVを取り込んだときに同じ明細が二重に登録される。なので確定前の形式はファイルごと取り込まない。
+function isSmbcUnconfirmedCsv(bytes: Uint8Array): boolean {
+  const text = new TextDecoder("shift_jis").decode(bytes);
+  const first = text.split(/\r\n|\r|\n/).find((l) => l.trim().length > 0);
+  if (!first || first.includes("様,")) return false;
+  const cells = parseCsvLine(first).map((c) => c.trim());
+  return cells.length > 6 && /^20\d{2}\/\d{1,2}\/\d{1,2}$/.test(cells[0]) && /^'\d{2}\/\d{2}$/.test(cells[5]);
+}
+
 type SkippedRow = { raw: string; reason: string };
 type ParseResult = { rows: ParsedRow[]; skipped: SkippedRow[] };
 
@@ -572,6 +585,23 @@ Deno.serve(async (req: Request) => {
       for (const file of files) {
         try {
           const bytes = await downloadFile(accessToken, file.id);
+          if (isSmbcUnconfirmedCsv(bytes)) {
+            // 毎日同じエラーを出さないよう old に移してから、取り込まなかった理由を残す
+            await moveFile(accessToken, file.id, folder.id, oldFolder.id);
+            await admin.from("import_logs").insert({
+              user_id: card.user_id,
+              card_id: card.id,
+              status: "error",
+              new_count: 0,
+              needs_review_count: 0,
+              source_file_name: file.name,
+              error_message:
+                "三井住友の確定前の形式のCSVのため取り込みませんでした（見出し行が無く、3列目が「ご本人」の形式）。" +
+                "お支払い金額が確定してから、もう一度CSVを取得してください。",
+            });
+            summary.push({ card: card.name, file: file.name, newCount: 0, skipped: 0, unconfirmed: true });
+            continue;
+          }
           const { rows, skipped } = parseCsv(bytes, profile);
 
           // 1行ずつ順番に処理する（同じ利用先が同じファイル内に複数回出てきたとき、
