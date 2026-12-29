@@ -3,7 +3,7 @@
 // card_statements に source='auto', status='confirmed' として登録する。
 // （以前は 'needs_review' をデフォルトにしていたが、取り込み結果は
 // 基本的に正しいため最初から確定済みとして扱い、必要なら list.html の
-// 「編集」から後で直せるようにする。マイナス金額や日付形式が想定外の行は
+// 「編集」から後で直せるようにする。金額や日付の形式が想定外の行は
 // parseCsv() の時点で card_statements に登録されずスキップされ、
 // import_logs の error_message に要確認として記録される。）
 // 呼び出し方法は2通り:
@@ -27,6 +27,7 @@
 // （AIはCloudflare Workers AIの無料枠の小型モデルのため、精度が完璧ではないため）。
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { errorMessage, importHashes, isSmbcUnconfirmedCsv, parseCsv, type ParsedRow, type Profile, sumByStatementMonth } from "./csv.ts";
 
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY は
 // Supabaseが全Edge Functionに自動的に渡す予約済みの環境変数（自分でsecrets setする必要はない）
@@ -174,139 +175,6 @@ async function moveFile(
 }
 
 // ---------------------------------------------------------------------------
-// CSVパース（csv_import_profiles の設定に従って機械的に列を読み替えるだけ。
-// 未知の形式を推測することはしない）
-// ---------------------------------------------------------------------------
-type Profile = {
-  issuer: string;
-  encoding: string;
-  header_rows_to_skip: number;
-  date_column: number;
-  date_format: string;
-  merchant_column: number;
-  amount_column: number;
-  memo_column: number | null;
-  skip_if_date_empty: boolean;
-};
-
-type ParsedRow = { used_date: string; merchant: string; amount: number; memo: string | null };
-
-// 簡易CSV行パーサー（ダブルクォート対応）
-function parseCsvLine(line: string): string[] {
-  const cells: string[] = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const c = line[i];
-    if (inQuotes) {
-      if (c === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; } else { inQuotes = false; }
-      } else {
-        cur += c;
-      }
-    } else {
-      if (c === '"') inQuotes = true;
-      else if (c === ",") { cells.push(cur); cur = ""; }
-      else cur += c;
-    }
-  }
-  cells.push(cur);
-  return cells;
-}
-
-function normalizeDate(raw: string, format: string): string {
-  // "YYYY/MM/DD"（Vpass, アメックス, JCB, SAISON）と
-  // "YYYY-MM-DD"（To Me CARD/NICOS）に対応。今後カード会社が増えたら分岐を追加する。
-  if (format === "YYYY/MM/DD") {
-    const m = raw.trim().match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
-    if (!m) throw new Error(`日付の形式が想定外です: ${raw}`);
-    const [, y, mo, d] = m;
-    return `${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`;
-  }
-  if (format === "YYYY-MM-DD") {
-    const m = raw.trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-    if (!m) throw new Error(`日付の形式が想定外です: ${raw}`);
-    const [, y, mo, d] = m;
-    return `${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`;
-  }
-  throw new Error(`未対応の date_format です: ${format}`);
-}
-
-type SkippedRow = { raw: string; reason: string };
-type ParseResult = { rows: ParsedRow[]; skipped: SkippedRow[] };
-
-function parseCsv(bytes: Uint8Array, profile: Profile): ParseResult {
-  const decoder = new TextDecoder(profile.encoding);
-  const text = decoder.decode(bytes);
-  const lines = text.split(/\r\n|\r|\n/).filter((l) => l.length > 0);
-  const dataLines = lines.slice(profile.header_rows_to_skip);
-
-  const rows: ParsedRow[] = [];
-  const skipped: SkippedRow[] = [];
-
-  for (const line of dataLines) {
-    const cells = parseCsvLine(line);
-    const dateRaw = (cells[profile.date_column] ?? "").trim();
-    if (profile.skip_if_date_empty && dateRaw === "") continue; // 合計行などをスキップ
-    // 日付欄が全角/半角のダッシュだけの行（カード会社のCSVに混ざる「小計」区切り行など）は
-    // 利用明細ではないので、要確認扱いにもせず無条件で読み飛ばす
-    if (/^[-－]+$/.test(dateRaw)) continue;
-
-    const merchant = (cells[profile.merchant_column] ?? "").trim();
-    const amountRaw = (cells[profile.amount_column] ?? "").trim();
-    const amount = Number(amountRaw.replace(/,/g, ""));
-
-    // マイナス金額(返金など)や解釈できない値は、この1行だけスキップして
-    // 手入力での確認に回す（1行の異常でファイル全体の取り込みを止めない）
-    if (!Number.isFinite(amount) || amount < 0) {
-      skipped.push({
-        raw: line,
-        reason: `要確認(自動取り込み対象外): date=${dateRaw} amount="${amountRaw}"`,
-      });
-      continue;
-    }
-
-    let usedDate: string;
-    try {
-      usedDate = normalizeDate(dateRaw, profile.date_format);
-    } catch (e) {
-      skipped.push({ raw: line, reason: errorMessage(e) });
-      continue;
-    }
-
-    const memo = profile.memo_column != null ? (cells[profile.memo_column] ?? "").trim() || null : null;
-
-    rows.push({ used_date: usedDate, merchant, amount: Math.round(amount), memo });
-  }
-  return { rows, skipped };
-}
-
-// supabase-jsのエラーはErrorのインスタンスとは限らず、そのままStringにすると
-// "[object Object]" になってしまうことがあるため、中身を掘り出す
-function errorMessage(e: unknown): string {
-  if (e instanceof Error) return e.message;
-  if (e && typeof e === "object") {
-    const anyE = e as Record<string, unknown>;
-    const parts = [anyE.message, anyE.details, anyE.hint, anyE.code]
-      .filter((v) => v !== undefined && v !== null)
-      .map(String);
-    if (parts.length > 0) return parts.join(" / ");
-    try {
-      return JSON.stringify(e);
-    } catch {
-      return String(e);
-    }
-  }
-  return String(e);
-}
-
-async function computeImportHash(cardId: string, row: ParsedRow): Promise<string> {
-  const src = `${cardId}|${row.used_date}|${row.merchant}|${row.amount}`;
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(src));
-  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-// ---------------------------------------------------------------------------
 // カテゴリ自動分類（merchant_categories をナレッジとして使う）
 // 利用先(merchant)に keyword が含まれる行の中から、priority が高いもの
 // （同じ priority なら keyword が長い=より具体的なもの）を採用する。
@@ -418,6 +286,45 @@ ${choices.map((ch) => "- " + choiceLabel(ch)).join("\n")}
 }
 
 // ---------------------------------------------------------------------------
+// 取り込み済みの明細の支払月を CSV に合わせる・請求額の突き合わせ
+// ---------------------------------------------------------------------------
+type Admin = ReturnType<typeof createClient>;
+
+// 前に取り込んだ明細（ignoreDuplicates で飛ばされる）も、CSV から分かった支払月に合わせる
+async function updateStatementMonths(admin: Admin, cardId: string, insertRows: Record<string, unknown>[]) {
+  const wanted = new Map(insertRows.filter((r) => r.statement_month).map((r) => [r.import_hash as string, r.statement_month as string]));
+  if (wanted.size === 0) return;
+  const dates = insertRows.map((r) => r.used_date as string).sort();
+  const { data, error } = await admin.from("card_statements").select("id, import_hash, statement_month")
+    .eq("card_id", cardId).gte("used_date", dates[0]).lte("used_date", dates[dates.length - 1]);
+  if (error) throw error;
+  for (const row of data ?? []) {
+    const month = wanted.get(row.import_hash);
+    if (!month || row.statement_month === month) continue;
+    const { error: updateError } = await admin.from("card_statements").update({ statement_month: month }).eq("id", row.id);
+    if (updateError) throw updateError;
+  }
+}
+
+async function findTotalMismatches(admin: Admin, cardId: string, rows: ParsedRow[], declaredTotal: number | null): Promise<string[]> {
+  const yen = (n: number) => n.toLocaleString("ja-JP") + "円";
+  const problems: string[] = [];
+  const csvTotal = rows.reduce((sum, r) => sum + r.amount, 0);
+  if (declaredTotal !== null && declaredTotal !== csvTotal) {
+    problems.push(`【合計が不一致】CSVの請求額 ${yen(declaredTotal)} に対し、読み取れた明細の合計は ${yen(csvTotal)} です。`);
+  }
+  for (const [month, expected] of sumByStatementMonth(rows)) {
+    const { data, error } = await admin.from("card_statements").select("amount").eq("card_id", cardId).eq("billing_month", month);
+    if (error) throw error;
+    const actual = (data ?? []).reduce((sum: number, r: { amount: number }) => sum + Number(r.amount), 0);
+    if (actual !== expected) {
+      problems.push(`【合計が不一致】${month.slice(0, 7)} 支払分は CSV ${yen(expected)} に対し、アプリの明細は ${yen(actual)} です。`);
+    }
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
 // メイン処理
 // ---------------------------------------------------------------------------
 Deno.serve(async (req: Request) => {
@@ -451,36 +358,6 @@ Deno.serve(async (req: Request) => {
     // ここから先はすべて service_role 相当の権限（RLSを迂回）で実行
     const admin = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
 
-    // 半自動版が読み取った実際の締め日を記録するだけの呼び出し（取り込みはしない）。
-    // 例: {"closing_dates": {"issuer": "amex", "dates": ["2026-09-18", "2026-10-16"]}}
-    // 記録されると card_closing_dates のトリガーがそのカードの明細の支払月を計算し直す。
-    const body = await req.json().catch(() => ({}));
-    if (body?.closing_dates) {
-      const { issuer, dates } = body.closing_dates;
-      const validDates = Array.isArray(dates) ? dates.filter((d: unknown) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) : [];
-      if (typeof issuer !== "string" || validDates.length === 0) {
-        return new Response(JSON.stringify({ ok: false, error: "closing_dates needs issuer and dates (YYYY-MM-DD)" }), {
-          status: 400,
-          headers: { "content-type": "application/json", ...CORS_HEADERS },
-        });
-      }
-      const { data: issuerCards, error: issuerCardsErr } = await admin.from("cards").select("id").eq("issuer", issuer);
-      if (issuerCardsErr) throw issuerCardsErr;
-      const rows = (issuerCards ?? []).flatMap((c: { id: string }) => validDates.map((d: string) => ({ card_id: c.id, closing_date: d })));
-      let added = 0;
-      if (rows.length > 0) {
-        const { data: inserted, error } = await admin
-          .from("card_closing_dates")
-          .upsert(rows, { onConflict: "card_id,closing_date", ignoreDuplicates: true })
-          .select("card_id");
-        if (error) throw error;
-        added = inserted?.length ?? 0;
-      }
-      return new Response(JSON.stringify({ ok: true, closing_dates: { issuer, cards: issuerCards?.length ?? 0, added } }), {
-        headers: { "content-type": "application/json", ...CORS_HEADERS },
-      });
-    }
-
     const accessToken = await getGoogleAccessToken();
 
     const [
@@ -490,7 +367,7 @@ Deno.serve(async (req: Request) => {
       { data: categoryRows, error: categoriesErr },
       { data: subcategoryRows, error: subcategoriesErr },
     ] = await Promise.all([
-      admin.from("cards").select("id, user_id, name, issuer").eq("is_active", true),
+      admin.from("cards").select("id, user_id, name, issuer, closing_day, closes_at_month_end").eq("is_active", true),
       admin.from("csv_import_profiles").select("*"),
       admin.from("merchant_categories").select("user_id, keyword, category_name, subcategory_name, priority, source"),
       admin.from("categories").select("user_id, name, sort_order").order("sort_order", { ascending: true }),
@@ -572,12 +449,30 @@ Deno.serve(async (req: Request) => {
       for (const file of files) {
         try {
           const bytes = await downloadFile(accessToken, file.id);
-          const { rows, skipped } = parseCsv(bytes, profile);
+          if (isSmbcUnconfirmedCsv(bytes)) {
+            // 毎日同じエラーを出さないよう old に移してから、取り込まなかった理由を残す
+            await moveFile(accessToken, file.id, folder.id, oldFolder.id);
+            await admin.from("import_logs").insert({
+              user_id: card.user_id,
+              card_id: card.id,
+              status: "error",
+              new_count: 0,
+              needs_review_count: 0,
+              source_file_name: file.name,
+              error_message:
+                "三井住友の確定前の形式のCSVのため取り込みませんでした（見出し行が無く、3列目が「ご本人」の形式）。" +
+                "お支払い金額が確定してから、もう一度CSVを取得してください。",
+            });
+            summary.push({ card: card.name, file: file.name, newCount: 0, skipped: 0, unconfirmed: true });
+            continue;
+          }
+          const { rows, skipped, declaredTotal } = parseCsv(bytes, profile, file.name, card);
+          const hashes = await importHashes(card.id, rows);
 
           // 1行ずつ順番に処理する（同じ利用先が同じファイル内に複数回出てきたとき、
           // 2回目以降はAI判定を呼ばずにこの場で更新したルールを再利用するため）
           const insertRows: Record<string, unknown>[] = [];
-          for (const r of rows) {
+          for (const [i, r] of rows.entries()) {
             // 1. まずナレッジ（merchant_categories）に一致するか確認
             const resolved = resolveCategory(categoryRulesByUser, card.user_id, r.merchant);
             let category: string | null = resolved?.category ?? null;
@@ -632,7 +527,8 @@ Deno.serve(async (req: Request) => {
               memo: r.memo,
               status: "confirmed",
               source: "auto",
-              import_hash: await computeImportHash(card.id, r),
+              import_hash: hashes[i],
+              statement_month: r.statement_month,
             });
           }
 
@@ -644,25 +540,29 @@ Deno.serve(async (req: Request) => {
               .select("id");
             if (error) throw error;
             newCount = inserted?.length ?? 0;
+            await updateStatementMonths(admin, card.id, insertRows);
           }
+          const mismatches = await findTotalMismatches(admin, card.id, rows, declaredTotal);
 
           await moveFile(accessToken, file.id, folder.id, oldFolder.id);
 
-          const skippedNote = skipped.length > 0
-            ? `${skipped.length}件の行を要確認としてスキップしました（手入力での確認・登録をお願いします）: ` +
-              skipped.map((s) => s.reason).join(" / ")
-            : null;
+          const notes = [...mismatches];
+          if (skipped.length > 0) {
+            notes.push(`${skipped.length}件の行を要確認としてスキップしました（手入力での確認・登録をお願いします）: ` +
+              skipped.map((s) => s.reason).join(" / "));
+          }
 
           await admin.from("import_logs").insert({
             user_id: card.user_id,
             card_id: card.id,
-            status: "success",
+            // 明細は取り込めていても、請求額と合わないときは取得ログで気づけるように error にする
+            status: mismatches.length > 0 ? "error" : "success",
             new_count: newCount,
             needs_review_count: newCount,
             source_file_name: file.name,
-            error_message: skippedNote,
+            error_message: notes.length > 0 ? notes.join(" / ") : null,
           });
-          summary.push({ card: card.name, file: file.name, newCount, skipped: skipped.length });
+          summary.push({ card: card.name, file: file.name, newCount, skipped: skipped.length, ...(mismatches.length > 0 ? { mismatches } : {}) });
         } catch (e) {
           await admin.from("import_logs").insert({
             user_id: card.user_id,
