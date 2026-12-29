@@ -218,13 +218,6 @@
         </div>
         <div class="add-field" style="width:120px;">
           <select id="new-closing-day">
-            <option value="1">1日</option>
-            <option value="5">5日</option>
-            <option value="10">10日</option>
-            <option value="15" selected>15日</option>
-            <option value="20">20日</option>
-            <option value="25">25日</option>
-            <option value="eom">末日</option>
           </select>
         </div>
         <div class="add-field" style="width:110px;">
@@ -240,7 +233,7 @@
       <p id="add-error" class="error-banner hidden" style="margin:0 24px 16px;"></p>
     </section>
 
-    <p class="lead">締め日は明細一覧・分析での「支払月」の自動計算に使われます。実際の請求と異なる場合はここで修正してください。カードを削除すると、そのカードの明細もすべて削除されます。</p>
+    <p class="lead">締め日は、手入力の明細の「支払月」の計算に使われます。CSVで取り込んだ明細は、カード会社のCSVから支払月を決めます（アメックスは、CSVの「データ処理日」をここの締め日で区切るので、カードを追加したら最初のCSVを取り込む前に正しい締め日を設定してください）。カードを削除すると、そのカードの明細もすべて削除されます。</p>
   </main>
 
 <script>
@@ -265,9 +258,9 @@
     infoBanner.classList.remove('hidden');
   }
 
-  // 締め日の設定を直した後、すでに取り込み済みの明細の「支払月」を
+  // 締め日の設定を直した後、すでに登録済みの明細の「支払月」を
   // DB の compute_billing_month（保存時のトリガーと同じ計算）で計算し直す。
-  // Amex のように締め日が月ごとに動くカードは、記録された実際の締め日（card_closing_dates）を使う。
+  // CSV から支払月が分かった明細（statement_month あり）は変わらない。
   async function recomputeBillingMonths(cardId) {
     const { data, error } = await supabaseClient.rpc('recompute_billing_months', { p_card_id: cardId });
     if (error) { showError(errorBanner, '支払月の再計算エラー: ' + error.message); return 0; }
@@ -279,11 +272,13 @@
   }
 
   function closingOptionsHtml(selectedValue) {
-    const opts = [['1','1日'], ['5','5日'], ['10','10日'], ['15','15日'], ['20','20日'], ['25','25日'], ['eom','末日']];
+    const opts = Array.from({ length: 31 }, (_, i) => [String(i + 1), (i + 1) + '日']).concat([['eom', '末日']]);
     return opts.map(([v, label]) =>
       `<option value="${v}" ${String(selectedValue) === v ? 'selected' : ''}>${label}</option>`
     ).join('');
   }
+
+  document.getElementById('new-closing-day').innerHTML = closingOptionsHtml('15');
 
   async function loadCards() {
     state.loading = true;

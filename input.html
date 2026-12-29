@@ -268,8 +268,7 @@
     return state.cards.find((c) => c.id === cardSelect.value);
   }
 
-  // 支払月は DB の compute_billing_month で計算する（保存時のトリガーと同じ計算。
-  // Amex のように締め日が月ごとに動くカードは、記録された実際の締め日を使う）。
+  // 支払月は DB の compute_billing_month で計算する（保存時のトリガーと同じ計算）。
   let previewRequest = 0;
   async function updateBillingPreview(card, dateStr) {
     const request = ++previewRequest;
